@@ -1,4 +1,8 @@
 import * as THREE from 'three';
+import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
+import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
+import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
 import { Archer3D, ArcherAnimState } from './archer';
 import { ForestAudioEngine } from './audio';
 import {
@@ -41,6 +45,9 @@ export class ForbiddenForestEngine {
   private readonly onHudUpdate: (hud: HudSnapshot) => void;
 
   private renderer!: THREE.WebGLRenderer;
+  private composer: EffectComposer | null = null;
+  private bloomPass: UnrealBloomPass | null = null;
+  private envRT: THREE.WebGLRenderTarget | null = null;
   private scene!: THREE.Scene;
   private camera!: THREE.PerspectiveCamera;
   private textures!: ProceduralTextureSet;
@@ -159,19 +166,59 @@ export class ForbiddenForestEngine {
     this.container.appendChild(this.renderer.domElement);
 
     this.scene = new THREE.Scene();
-    this.camera = new THREE.PerspectiveCamera(42, width / height, 0.2, 220);
-    this.camera.position.set(0, 3.65, 17.6);
-    this.camera.lookAt(0, 3.2, 0);
+    this.camera = new THREE.PerspectiveCamera(40, width / height, 0.2, 220);
+    this.camera.position.set(0, 3.5, 16.4);
+    this.camera.lookAt(0, 3.05, 0);
+
+    // Procedural HDR Nocturnal Forest IBL Environment Map for realistic PBR specular reflections
+    const pmrem = new THREE.PMREMGenerator(this.renderer);
+    const envScene = new THREE.Scene();
+    const envSky = new THREE.Mesh(
+      new THREE.SphereGeometry(20, 16, 12),
+      new THREE.ShaderMaterial({
+        side: THREE.BackSide,
+        vertexShader: `
+          varying vec3 vPos;
+          void main() {
+            vPos = position;
+            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+          }
+        `,
+        fragmentShader: `
+          varying vec3 vPos;
+          void main() {
+            float y = normalize(vPos).y;
+            vec3 ground = vec3(0.06, 0.11, 0.06);
+            vec3 horizon = vec3(0.24, 0.34, 0.48);
+            vec3 zenith = vec3(0.45, 0.62, 0.92);
+            vec3 col = y < 0.0 ? mix(horizon, ground, -y) : mix(horizon, zenith, pow(y, 0.7));
+            gl_FragColor = vec4(col, 1.0);
+          }
+        `,
+      })
+    );
+    envScene.add(envSky);
+    this.envRT = pmrem.fromScene(envScene, 0.04);
+    this.scene.environment = this.envRT.texture;
+    this.scene.environmentIntensity = 0.65;
+    pmrem.dispose();
 
     this.textures = createProceduralTextures();
     this.world = new ForestWorld(this.scene, this.textures, this.quality === 'high');
     this.factory = new MonsterFactory(this.textures);
 
-    this.archer = new Archer3D();
+    this.archer = new Archer3D(this.textures);
     this.archer.root.position.set(0, 0, 0);
     this.scene.add(this.archer.root);
     this.scene.add(this.archer.groundQuiversGroup);
     this.archer.setReserveQuiversVisible(4);
+
+    // Cinematic selective UnrealBloom post-processing pipeline
+    this.composer = new EffectComposer(this.renderer);
+    this.composer.addPass(new RenderPass(this.scene, this.camera));
+    this.bloomPass = new UnrealBloomPass(new THREE.Vector2(width, height), 0.38, 0.55, 0.78);
+    this.composer.addPass(this.bloomPass);
+    this.composer.addPass(new OutputPass());
   }
 
   private bindEvents(): void {
@@ -189,6 +236,7 @@ export class ForbiddenForestEngine {
     this.camera.aspect = width / height;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(width, height);
+    this.composer?.setSize(width, height);
   };
 
   private handleKeyDown = (e: KeyboardEvent): void => {
@@ -421,6 +469,9 @@ export class ForbiddenForestEngine {
   public setQuality(q: GraphicsQuality): void {
     this.quality = q;
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, q === 'high' ? 2 : 1.25));
+    if (this.bloomPass) {
+      this.bloomPass.enabled = q === 'high';
+    }
     this.emitHud();
   }
 
@@ -600,7 +651,11 @@ export class ForbiddenForestEngine {
       this.update(dt);
     }
 
-    this.renderer.render(this.scene, this.camera);
+    if (this.composer && this.quality === 'high') {
+      this.composer.render();
+    } else {
+      this.renderer.render(this.scene, this.camera);
+    }
   };
 
   private update(dt: number): void {
@@ -1294,8 +1349,8 @@ export class ForbiddenForestEngine {
   private updateCamera(dt: number, runDelta: number): void {
     // Subtle dynamic camera lead & shake for tactile 3D immersion
     const targetX = this.isRunning ? this.facing * 1.15 : 0;
-    const targetZ = this.phase === 'dying' ? 14.5 : this.phase === 'victory' ? 15.8 : 17.6;
-    const targetY = this.phase === 'dying' ? 2.9 : 3.65;
+    const targetZ = this.phase === 'dying' ? 13.5 : this.phase === 'victory' ? 14.8 : 16.4;
+    const targetY = this.phase === 'dying' ? 2.8 : 3.5;
 
     this.camera.position.x += (targetX - this.camera.position.x) * Math.min(1, dt * 3.5);
     this.camera.position.y += (targetY - this.camera.position.y) * Math.min(1, dt * 3.5);
@@ -1367,6 +1422,8 @@ export class ForbiddenForestEngine {
     this.audio.dispose();
     this.world.dispose();
     this.textures.dispose();
+    this.envRT?.dispose();
+    this.composer?.dispose();
     this.renderer.dispose();
   }
 }
